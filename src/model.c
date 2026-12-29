@@ -15,6 +15,7 @@ const char *screen_tvoc_text(unsigned level) {
 }
 void screen_init(screen_model *m) {
   memset(m, 0, sizeof(*m));
+  m->hcho.status = 0x59;
   scene_defaults(&m->scene);
   appearance_default(&m->appearance);
 }
@@ -47,15 +48,57 @@ void screen_sample_set(screen_model *m, unsigned i, float v, bool valid,
                        uint32_t now) {
   if (i >= SCREEN_METRICS)
     return;
-  if (valid && isfinite(v))
-    m->present |= 1u << i;
   m->samples[i] = (screen_sample){v, now, valid && isfinite(v)};
   if (i == MET_TVOC && valid && isfinite(v) && v >= 0 && v <= 65535)
     m->tvoc_level = screen_tvoc_level(m->tvoc_level, (unsigned)v);
 }
+static bool fresh(const screen_sample *sample, uint32_t now) {
+  return (uint32_t)(now - sample->at) < 20000;
+}
 bool screen_sample_valid(const screen_model *m, unsigned i, uint32_t now) {
-  return i < SCREEN_METRICS && m->samples[i].valid &&
-         (uint32_t)(now - m->samples[i].at) < 20000;
+  return i < SCREEN_METRICS && m->samples[i].valid && fresh(&m->samples[i], now);
+}
+uint8_t screen_hcho_status(const screen_model *m, uint32_t now) {
+  return fresh(&m->samples[MET_HCHO], now) ? m->hcho.status : 0x59;
+}
+/* SV.04.00.04.00 0x2ee88. Select the phase at detection, then advance on
+ * monotonic time. A late clock sync can recover the original start UTC. */
+void screen_hcho_receive(screen_model *m, uint16_t value, uint8_t raw_status,
+                         uint32_t utc, uint32_t now) {
+  screen_hcho *h = &m->hcho;
+  h->missed = 0;
+  if (h->status == 0x59) {
+    h->started = now;
+    h->clock_pending = true;
+    h->warmup_seconds = 3600;
+  }
+  uint32_t elapsed = (now - h->started) / 1000;
+  if (h->clock_pending && utc) {
+    uint32_t start = utc - elapsed;
+    uint32_t gap = h->last_stop && start >= h->last_stop ? start - h->last_stop : UINT32_MAX;
+    h->warmup_seconds = gap <= 172800 ? 0 : gap <= 604800 ? 1800 : 3600;
+    h->clock_pending = false;
+  }
+  if (elapsed > 21600 || (h->warmup_seconds == 1800 && elapsed > 1800)) {
+    h->warmup_seconds = 0;
+    h->clock_pending = false;
+  }
+  if (raw_status) h->status = 0x52;
+  else if (!h->warmup_seconds) h->status = 0x51;
+  else h->status = elapsed <= h->warmup_seconds ? 0x56 : 0x57;
+  bool readable = h->status == 0x51 || h->status == 0x57;
+  h->value = readable ? value : 0;
+  screen_sample_set(m, MET_HCHO, h->value / 100.0f, readable, now);
+}
+bool screen_hcho_stop(screen_model *m, uint32_t utc) {
+  screen_hcho *h = &m->hcho;
+  bool save = h->status == 0x51 && utc && h->last_stop != utc;
+  if (save) h->last_stop = utc;
+  h->status = 0x59;
+  h->value = 0;
+  h->missed = 0;
+  m->samples[MET_HCHO] = (screen_sample){0};
+  return save;
 }
 static void append(screen_model *m, uint32_t minute, uint32_t now,
                    bool missing) {

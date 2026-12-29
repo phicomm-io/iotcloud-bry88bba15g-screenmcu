@@ -16,7 +16,7 @@ typedef struct {
  * flags +0x64/+0x65. No elapsed-wall-time approximation is substituted. */
 bool sensor_sht_compensate(sensor_sht_state *,const sensor_sht_config *,
  const uint8_t frame[6],uint8_t hcho_status,bool ramp,bool force,sensor_sht_result *);
-/* UART3 CMD=1 value and raw status. Wire units intentionally not guessed. */
+/* UART3 CMD=1 converted H (0.01 mg/m³) and raw module status. */
 bool sensor_hcho(const uint8_t *,unsigned,uint16_t *,uint8_t *);
 /* Original 400 ms slots: HCHO, CO2, SHT command/read, AM1008L.
  * A successful SHT result therefore advances compensation every 3.2 s. */

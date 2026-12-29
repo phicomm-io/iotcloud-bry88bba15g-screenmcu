@@ -91,7 +91,8 @@ static lv_obj_t *box(lv_obj_t *parent,int x,int y,int w,int h,unsigned color,int
   lv_obj_clear_flag(o,LV_OBJ_FLAG_SCROLLABLE); return o;
 }
 static void number(char *b,size_t n,float v,unsigned binding) {
-  if (fabsf(v)>=1e6f) snprintf(b,n,"%.1fM",(double)v/1e6);
+  if (binding==MET_HCHO) snprintf(b,n,"%.2f",(double)v);
+  else if (fabsf(v)>=1e6f) snprintf(b,n,"%.1fM",(double)v/1e6);
   else if (fabsf(v)>=10000) snprintf(b,n,"%.0fk",(double)v/1000);
   else if (binding==MET_TEMP || (fabsf(v)<100 && v!=floorf(v))) snprintf(b,n,"%.1f",(double)v);
   else snprintf(b,n,"%.0f",(double)v);
@@ -105,7 +106,7 @@ static const char *metric_name(unsigned n) {
   return names[n<=6?n:6];
 }
 static const char *metric_unit(unsigned n) {
-  static const char *units[]={"°C","%","ppm","µg/m³","ppb","",""};
+  static const char *units[]={"°C","%","ppm","µg/m³","ppb","mg/m³",""};
   return units[n<=6?n:6];
 }
 /* Vector weather symbols use a single draw object, no image bank or bitmap. */
@@ -267,6 +268,7 @@ static void value_card(lv_obj_t *c,const scene_item *it,const char *title,
 typedef struct {
   unsigned kind,n,count,minutes; float values[3][256]; uint32_t mask[3][8];
   float lo[3],hi[3]; uint8_t axis[3];
+  bool hcho_axis[3];
   unsigned palette[3], grid;
   char names[3][32],units[3][16];
 } plot_data;
@@ -358,7 +360,7 @@ static bool prepare_plot(plot_data *p,const screen_model *m,const scene_item *it
     unsigned limit=it->points?it->points:32;
     p->n=minutes<limit?minutes:limit;
     for(unsigned k=0;k<p->count;k++) {
-      unsigned b=binding[k];if(b>=SCREEN_METRICS||b==MET_HCHO)return false;
+      unsigned b=binding[k];if(b>=SCREEN_METRICS)return false;
       snprintf(p->names[k],32,"%.31s",screen_translate(english,metric_name(b)));strcpy(p->units[k],metric_unit(b));
       double sums[256]={0};
       uint16_t counts[256]={0};
@@ -392,6 +394,7 @@ static bool prepare_plot(plot_data *p,const screen_model *m,const scene_item *it
       if(j<k)p->axis[k]=p->axis[j];
       else {if(axes>=(p->kind==SC_CH_DUAL?2u:3u))return false;p->axis[k]=axes++;}
     }
+    if(it->binding!=SC_BIND_EXTERNAL&&binding[k]==MET_HCHO)p->hcho_axis[p->axis[k]]=true;
     for(unsigned i=0;i<p->n;i++) if(valid_at(p,k,i)) {
       float value=p->values[k][i];
       if(additive&&value<0)return false;
@@ -404,10 +407,17 @@ static bool prepare_plot(plot_data *p,const screen_model *m,const scene_item *it
   }
   for(unsigned a=0;a<3;a++) {
     if(additive||p->kind==SC_CH_BAR)p->lo[a]=0;
-    if(p->hi[a]<=p->lo[a])p->hi[a]=p->lo[a]+1;
+    if(p->hcho_axis[a])p->hi[a]=fmaxf(p->hi[a],p->lo[a]+0.02f);
+    else if(p->hi[a]<=p->lo[a])p->hi[a]=p->lo[a]+1;
     p->hi[a]+=(p->hi[a]-p->lo[a])*.08f;
   }
   return have[0]||have[1]||have[2];
+}
+static void plot_value(char *value,size_t size,const plot_data *p,unsigned k,
+                       const screen_model *m,uint32_t now) {
+  bool hcho=p->hcho_axis[p->axis[k]];
+  if(!valid_at(p,k,p->n-1)||(hcho&&!screen_sample_valid(m,MET_HCHO,now)))strcpy(value,"--");
+  else number(value,size,p->values[k][p->n-1],hcho?MET_HCHO:MET_CO2);
 }
 static void plot_range(char *b,size_t n,const plot_data *p,const scene_item *it) {
   unsigned minutes=p->minutes?p->minutes:(it->hours?it->hours:24)*60;
@@ -452,7 +462,7 @@ static void chart(lv_obj_t *c,const screen_model *m,const scene_item *it,
       lv_obj_add_event_cb(plot,draw_plot,LV_EVENT_DRAW_MAIN,p);
     }
     for(unsigned k=0;k<p->count;k++) {
-      char value[32]="--";if(valid_at(p,k,p->n-1))number(value,sizeof(value),p->values[k][p->n-1],MET_CO2);
+      char value[32];plot_value(value,sizeof(value),p,k,m,now);
       if(p->count==1) {
         label(c,0,it->hide_title?10:58,summary_width,64,value,fit_font(value,48,true,summary_width,64),custom&&(custom->mask&4)?wc(2):colors[k]);
         label(c,0,it->hide_title?78:126,summary_width,36,p->units[k],screen_ui_font(24,false),wc(3));
@@ -491,7 +501,8 @@ static void chart(lv_obj_t *c,const screen_model *m,const scene_item *it,
       if(a&&!p->axis[1]&&!p->axis[2])continue;
       for(unsigned i=0;i<3;i++) {
         float v=p->hi[a]-(p->hi[a]-p->lo[a])*i/2;
-        if(fabsf(v)>=10000)snprintf(b,sizeof(b),"%.0fk",(double)v/1000);
+        if(p->hcho_axis[a])number(b,sizeof(b),v,MET_HCHO);
+        else if(fabsf(v)>=10000)snprintf(b,sizeof(b),"%.0fk",(double)v/1000);
         else if(fabsf(v)>=1000)snprintf(b,sizeof(b),"%.1fk",(double)v/1000);
         else if(fabsf(v)>=10)snprintf(b,sizeof(b),"%.0f",(double)v);
         else snprintf(b,sizeof(b),"%.1f",(double)v);
@@ -502,8 +513,10 @@ static void chart(lv_obj_t *c,const screen_model *m,const scene_item *it,
     label(c,82,legend-44,w-90,40,b,&zh32,wc(3));
   }
   for(unsigned k=0;k<p->count;k++) {
-    char value[32]="--";if(valid_at(p,k,p->n-1))number(value,sizeof(value),p->values[k][p->n-1],MET_CO2);
-    if(p->axis[2]==2)snprintf(b,sizeof(b),"%s %s %s [%.0f-%.0f]",p->names[k],value,p->units[k],(double)p->lo[p->axis[k]],(double)p->hi[p->axis[k]]);
+    char value[32];plot_value(value,sizeof(value),p,k,m,now);
+    unsigned axis=p->axis[k];
+    int digits=p->hcho_axis[axis]?2:0;
+    if(p->axis[2]==2)snprintf(b,sizeof(b),"%s %s %s [%.*f-%.*f]",p->names[k],value,p->units[k],digits,(double)p->lo[axis],digits,(double)p->hi[axis]);
     else snprintf(b,sizeof(b),"%s %s %s",p->names[k],value,p->units[k]);
     label(c,0,legend+k*38,w,38,b,p->axis[2]==2?screen_ui_font(24,false):&zh32,legend_color(k));
   }
@@ -569,7 +582,6 @@ static lv_obj_t *component(lv_obj_t *root,const screen_model *m,const scene_item
   if(it->type==SC_VALUE) {
     bool local=it->binding<SCREEN_METRICS;
     bool ok=local?screen_sample_valid(m,it->binding,now):fresh&&d->count;
-    if(it->binding==MET_HCHO)ok=false;
     float v=local?m->samples[it->binding].value:ok?d->values[0]:0;
     bool grade=it->value_mode==SC_VALUE_GRADE||
                (local&&it->binding==MET_TVOC&&it->value_mode==SC_VALUE_AUTO);
@@ -581,7 +593,20 @@ static lv_obj_t *component(lv_obj_t *root,const screen_model *m,const scene_item
     unsigned color=ok?wc(2):MUTED;
     if(it->binding==MET_TVOC&&m->tvoc_level==3)color=appearance_color(appearance,AP_DANGER);
     const char *unit=it->unit;if(local)unit=metric_unit(it->binding);
-    if(grade||it->binding==MET_HCHO)unit="";
+    if(it->binding==MET_HCHO) {
+      uint8_t status=screen_hcho_status(m,now);
+      if(status==0x57)color=0x848284; /* Stock RGB565 0x8410. */
+      if(!ok)unit="";
+      if(status==0x56) {
+        grade=true;
+        strcpy(b,english?"Warming":screen_font_resources.state==RESOURCE_READY?"预热中":"等待");
+      } else if(status==0x52) {
+        grade=true;
+        strcpy(b,english?"Fault":"故障");
+        color=appearance_color(appearance,AP_DANGER);
+      }
+    }
+    if(grade)unit="";
     if(warming)unit=english?"Wait":"等待";
     value_card(c,it,title,!local&&d&&!fresh?"已过期":unit,b,grade,color,w,h);
   } else if(it->type==SC_TEXT) {
@@ -636,6 +661,7 @@ static uint64_t content_hash(const screen_model *m,const scene_item *it,uint32_t
     if(it->type==SC_CLOCK){HASH(m->clock_valid);HASH(m->hour);HASH(m->minute);HASH(m->local_day);}
     else if(it->type==SC_VALUE&&it->binding<SCREEN_METRICS) {
       bool valid=screen_sample_valid(m,it->binding,now);HASH(valid);
+      if(it->binding==MET_HCHO){uint8_t status=screen_hcho_status(m,now);HASH(status);}
       char text[32]="--";
       bool grade=it->binding==MET_TVOC&&it->value_mode!=SC_VALUE_NUMBER;
       if(valid&&!grade)number(text,sizeof(text),m->samples[it->binding].value,it->binding);

@@ -154,14 +154,15 @@ void factory_snapshot(factory_owner *f, const char *token, bool response) {
       value = (int)value;
     if (i == MET_TEMP)
       value *= 10;
+    if (i == MET_HCHO && valid)
+      value = m->hcho.value;
     cJSON_AddNumberToObject(s, names[i], value);
-    cJSON_AddNumberToObject(s, states[i],
-                            i == MET_TVOC && f->runtime->air_owned &&
-                                f->runtime->air.tvoc_status == 0x56 ? 0x56
-                            : valid ? 0x51
-                            : i == MET_HCHO && !(m->present & (1u << i))
-                                ? 0x59
-                                : 0x52);
+    unsigned status = valid ? 0x51 : 0x52;
+    if (i == MET_HCHO)
+      status = screen_hcho_status(m, f->runtime->now);
+    if (i == MET_TVOC && f->runtime->air_owned && f->runtime->air.tvoc_status == 0x56)
+      status = 0x56;
+    cJSON_AddNumberToObject(s, states[i], status);
   }
   uint32_t warmup_duration, warmup_elapsed, warmup_remaining;
   if (f->runtime->air_owned &&
