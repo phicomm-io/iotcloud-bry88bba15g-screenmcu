@@ -22,6 +22,12 @@ typedef struct {
   uint8_t valid;
 } screen_point;
 typedef struct {
+  uint32_t started, last_stop; /* Monotonic ms and retained UTC seconds. */
+  uint16_t warmup_seconds, value; /* Integer H for the device links. */
+  uint8_t status, missed;
+  bool clock_pending;
+} screen_hcho;
+typedef struct {
   screen_widgets external;
   screen_scene scene;
   screen_appearance appearance;
@@ -29,7 +35,7 @@ typedef struct {
   screen_weather weather;
   reminder_notice reminders[REMINDER_MAX];
   bool dnd, ota;
-  uint8_t present;
+  screen_hcho hcho;
   screen_sample samples[SCREEN_METRICS];
   /* Factory category, 1=优, 2=良, 3=差. Raw TVOC remains available for calibration. */
   uint8_t tvoc_level;
@@ -48,6 +54,10 @@ void screen_init(screen_model *);
 void screen_event(screen_model *, unsigned clicks);
 void screen_sample_set(screen_model *, unsigned, float, bool, uint32_t);
 bool screen_sample_valid(const screen_model *, unsigned, uint32_t);
+void screen_hcho_receive(screen_model *, uint16_t value, uint8_t raw_status,
+                         uint32_t utc, uint32_t now);
+uint8_t screen_hcho_status(const screen_model *, uint32_t now);
+bool screen_hcho_stop(screen_model *, uint32_t utc);
 void screen_record(screen_model *, uint32_t);
 unsigned screen_tvoc_level(unsigned previous, unsigned raw);
 const char *screen_tvoc_text(unsigned level);

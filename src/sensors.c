@@ -21,14 +21,13 @@ unsigned battery_permille(unsigned mv){
  return 1000;
 }
 
-/* 0x4a888: CMD=1 requires frame[13], beyond the common value envelope. */
+/* 0x4a888: CMD=1 requires frame[13] followed by a separate checksum. */
 bool sensor_hcho(const uint8_t *p,unsigned n,uint16_t *value,uint8_t *status){
  uint16_t raw;
- if(!value||!status||n<14||!sensor_uart_value(p,n,1,&raw))return false;
- float x=(float)((double)raw*1.25/10.0);
- x=(float)((double)x+1.0);
- if(x>50.0f)x=50.0f;
- *value=(uint16_t)x;*status=p[13];return true;
+ if(!value||!status||n<15||!sensor_uart_value(p,n,1,&raw))return false;
+ uint16_t h=raw/8+1;
+ *value=h>50?50:h;
+ *status=p[13];return true;
 }
 unsigned sensor_poll_next(sensor_poll_state *s) {
  unsigned slot=s->slot++ % 4;

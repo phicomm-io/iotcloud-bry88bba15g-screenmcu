@@ -79,11 +79,11 @@ static void recovery_latch(bool held) {
   fault_latch = held ? 0x52454356u : 0;
   __DSB();
 }
-static void air_stopped(void);
+static void sensors_stopped(bool all);
 static void power_off(void) {
   if (panel_ready) board_backlight(0);
   GPIO_ClrBit(GPIOD, 12);
-  if (normal_ready) air_stopped();
+  if (normal_ready) sensors_stopped(true);
   GPIO_ClrBit(GPIOA, 5);
   GPIO_ClrBit(GPIOM, 7);
   recovery_latch(false);
@@ -263,7 +263,7 @@ static void maintenance_activity(void *context, bool active) {
         runtime.display.configured ? runtime.display.policy.ceiling : 100,
         false, true));
     screen_module_inhibit(&runtime.module, active || wallpaper.active || font_bank.active);
-    if (active) air_stopped();
+    if (active) sensors_stopped(true);
     sensors_reset();
     screen_runtime_module_report(&runtime);
   }
@@ -273,7 +273,7 @@ static void wallpaper_activity(void *context,bool active) {
   (void)context;
   if(normal_ready){
     screen_module_inhibit(&runtime.module,active || maintenance.state || wallpaper.active || font_bank.active);
-    if(active)air_stopped();
+    if(active)sensors_stopped(false);
   }
 }
 static void maintenance_setup(void) {
@@ -519,7 +519,6 @@ static sensor_rx_frame frames[3];
 static void sensors_reset(void) {
   board_sensor_flush();memset(frames,0,sizeof(frames));
 }
-static uint8_t hcho_status = 0x59;
 static uint16_t tvoc_raw;
 static uint16_t pm25_raw;
 static bool pm25_calibrated;
@@ -532,14 +531,18 @@ static void air_apply(void) {
                     running ? (tvoc_raw > 2000 ? 2000 : tvoc_raw) : 0,
                     runtime.air.tvoc_status == 0x51 && !runtime.tvoc_wait_measurement, air_received_at);
 }
-static void air_save_stop(bool save) {
-  if (save && runtime.model.clock_valid &&
-      board_sensor_stop_save(runtime.air.last_stop))
+static void save_sensor_stops(bool save) {
+  if (save && board_sensor_stop_save(runtime.air.last_stop, runtime.model.hcho.last_stop)) {
     memcpy(factory.settings + 0x34, &runtime.air.last_stop, 4);
+    memcpy(factory.settings + 0x38, &runtime.model.hcho.last_stop, 4);
+  }
 }
-static void air_stopped(void) {
+static void sensors_stopped(bool all) {
+  uint32_t utc = runtime.model.clock_valid ? runtime.clock_epoch : 0;
   runtime.air.received = 0;
-  air_save_stop(sensor_air_update(&runtime.air, runtime.model.clock_valid ? runtime.clock_epoch : 0, runtime.now));
+  bool save = sensor_air_update(&runtime.air, utc, runtime.now);
+  if (all) save |= screen_hcho_stop(&runtime.model, utc);
+  save_sensor_stops(save);
   air_apply();
   runtime.calibration_valid_since[1] = 0;
 }
@@ -560,6 +563,7 @@ static void sensor_frame_read(unsigned index, uint32_t now) {
     unsigned n=sensor_rx_parse(f,entry);
     if (n) {
       uint16_t v;
+      uint8_t raw_status;
       static const uint8_t calibration_ack[] = {0x16, 1, 3, 0xe6};
       if (index == 0 && n == sizeof(calibration_ack) &&
           !memcmp(f->bytes, calibration_ack, sizeof(calibration_ack)))
@@ -586,8 +590,9 @@ static void sensor_frame_read(unsigned index, uint32_t now) {
                  f->bytes[1] == 1 && (f->bytes[2] == 3 || f->bytes[2] == 0x0b) &&
                  (uint8_t)(f->bytes[0]+f->bytes[1]+f->bytes[2]+f->bytes[3]) == 0) {
         sensor_air_receive(&runtime.air, false);
-      } else if (index == 2 && sensor_hcho(f->bytes, n, &v, &hcho_status))
-        screen_sample_set(&runtime.model, MET_HCHO, v, true, now);
+      } else if (index == 2 && sensor_hcho(f->bytes, n, &v, &raw_status))
+        screen_hcho_receive(&runtime.model, v, raw_status,
+                            runtime.model.clock_valid ? runtime.clock_epoch : 0, now);
       f->used = 0;
     }
   }
@@ -595,6 +600,10 @@ static void sensor_frame_read(unsigned index, uint32_t now) {
 static void sensors_tick(uint32_t now) {
   static uint32_t next;
   static sensor_poll_state schedule;
+  screen_hcho *hcho = &runtime.model.hcho;
+  uint32_t utc = runtime.model.clock_valid ? runtime.clock_epoch : 0;
+  if (hcho->status != 0x59 && screen_hcho_status(&runtime.model, now) == 0x59)
+    save_sensor_stops(screen_hcho_stop(&runtime.model, utc));
   for (unsigned i = 0; i < 3; i++)
     sensor_frame_read(i, now);
   if ((int32_t)(now - next) < 0)
@@ -602,7 +611,10 @@ static void sensors_tick(uint32_t now) {
   next = now + 400;
   static const uint8_t measure[] = {0x11, 1, 1, 0xed};
   switch (sensor_poll_next(&schedule)) {
-  case 0:
+  case SENSOR_POLL_HCHO:
+    if (hcho->missed >= 3)
+      save_sensor_stops(screen_hcho_stop(&runtime.model, utc));
+    if (hcho->status != 0x59) hcho->missed++;
     sensor_send(UART3, measure, sizeof(measure));
     break;
   case 1:
@@ -614,7 +626,7 @@ static void sensors_tick(uint32_t now) {
   case SENSOR_POLL_SHT_READ: {
     uint8_t raw[6];
     if (board_sht_read(raw))
-      screen_runtime_sht(&runtime, raw, hcho_status, true, false, now);
+      screen_runtime_sht(&runtime, raw, hcho->status, true, false, now);
     break;
   }
   case 3:
@@ -623,12 +635,12 @@ static void sensors_tick(uint32_t now) {
     {
       uint8_t frame[12];bool save;
       if (runtime.air.missed >= 3) runtime.air.received = 0;
-      unsigned n = sensor_air_poll(&runtime.air, runtime.model.clock_valid ? runtime.clock_epoch : 0, now,
+      unsigned n = sensor_air_poll(&runtime.air, utc, now,
           runtime.model.samples[MET_CO2].value,
-          runtime.model.samples[MET_HCHO].value, hcho_status,
+          hcho->value, hcho->status,
           runtime.sht_result.temperature10, runtime.sht_result.humidity10,
           frame, &save);
-      air_save_stop(save);air_apply();
+      save_sensor_stops(save);air_apply();
       sensor_send(UART2, frame, n);
     }
     break;
@@ -681,7 +693,7 @@ static void power_tick_board(void) {
   if (event & POWER_RESET)
     recovery_latch(false);
   if (event & POWER_RESET) {
-    air_stopped();
+    sensors_stopped(true);
     NVIC_SystemReset();
   }
   if (event & POWER_OFF) {
@@ -862,6 +874,7 @@ void screen_start(void) {
   uint32_t last_stop;
   memcpy(&last_stop, factory.settings + 0x34, sizeof(last_stop));
   sensor_air_init(&runtime.air, last_stop);
+  memcpy(&runtime.model.hcho.last_stop, factory.settings + 0x38, sizeof(last_stop));
   runtime.air.warmup_minutes=runtime.tvoc_warmup_minutes;
   runtime.air_owned = true;
   normal_ready = true;
@@ -887,7 +900,7 @@ void screen_start(void) {
     display_diag_poll();
     uint32_t now = board_ms;
     screen_runtime_tick(&runtime, now);
-    if (runtime.air_owned && !board_module_read(NULL)) air_stopped();
+    if (runtime.air_owned && !board_module_read(NULL)) sensors_stopped(false);
     bool media_busy=maintenance.state||wallpaper.active||font_bank.active;
     media_tick(&media,now,power.asleep||
       (runtime.display.configured?runtime.display.target==0:power.brightness==0),media_busy);
